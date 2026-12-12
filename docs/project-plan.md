@@ -15,7 +15,7 @@
 | M2 | Steering + speed control | Smooth steering, fixed & adaptive (slope) speed, car/pedestrian mode, HUD | `m2-steering-speed` | M1 | Done |
 | M3 | Biomes | 6 biomes (earth/field/campagne/mars/moon/saturn) palettes, sky/fog, noise params, UI picker | `m3-biomes` | M1 | Done |
 | M4 | GPS mode — route + elevation + satellite | Real journey from 2 GPS coords: route, elevation profile, satellite texture; client polyline following | `m4-gps-route-imagery` | M1, M3 | Done |
-| M5 | LOD bands complete | Grayed 3D transition band + full-colour PBR foreground | `m5-lod-bands` | M1, M3 |
+| M5 | LOD bands complete | Distance-based cross-fade: dots → mesh → grayed → full colour PBR | `m5-lod-bands` | M1, M3 | Done |
 | M6 | 3D buildings + street imagery | OSM building extrusion, facade textures from street imagery | `m6-buildings-streetview` | M4, M5 |
 | M7 | Video download | Download rendered journey as MP4/WebM | `m7-video-download` | M5 |
 | M8 | Audio DSP soundscape | Spatial footsteps/engine/wind, Doppler, per-biome ambience | `m8-audio-dsp` | M5 |

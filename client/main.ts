@@ -571,26 +571,61 @@ function updateCamera(dt: number) {
 }
 
 // ---------------------------------------------------------------------------
-// LOD band management
+// LOD band management (M5: distance-based cross-fade)
 // ---------------------------------------------------------------------------
+// Four bands by distance from camera:
+//   dots        -> far          (visible far, fade out approaching)
+//   mesh        -> mid + near   (full-colour PBR, always the base layer)
+//   grayMesh    -> near middle  (grayed transition, peaks in near-mid band)
+//   full colour -> immediate    (mesh is full-colour PBR at close range)
+//
+// All three geometry objects occupy the same world position; we cross-fade
+// their material opacity based on camera distance to avoid popping.
+
+// Returns 0 when dist <= close, 1 when dist >= far, smoothstep between.
+function fadeInWithDistance(dist: number, close: number, far: number): number {
+  if (dist <= close) return 0;
+  if (dist >= far) return 1;
+  return THREE.MathUtils.smoothstep(0, 1, (dist - close) / (far - close));
+}
+
+// Returns 1 when dist <= close, 0 when dist >= far, smoothstep between.
+function fadeOutWithDistance(dist: number, close: number, far: number): number {
+  return 1.0 - fadeInWithDistance(dist, close, far);
+}
+
+// Band-pass: 1 in [lo, hi], 0 outside, smoothstep at edges.
+function bandPass(dist: number, lo: number, hi: number, edge: number): number {
+  const rising = fadeInWithDistance(dist, lo - edge, lo);
+  const falling = fadeOutWithDistance(dist, hi, hi + edge);
+  return THREE.MathUtils.clamp(rising * falling, 0, 1);
+}
+
 function updateLodBands() {
   if (!camera || !dots || !mesh || !grayMesh) return;
 
   const cam = camera as THREE.Camera;
+  const cfg = BIOMES[currentBiome];
 
+  // Distance from camera to terrain origin as the LOD metric.
+  const dist = cam.position.length();
+
+  // ---- Dots (far band): visible far away, fade out as camera approaches ----
   const dotMat = dots.material as THREE.PointsMaterial;
-  dotMat.opacity = 1.0;
-  dots.visible = true;
+  dotMat.opacity = fadeOutWithDistance(dist, CONFIG.bandDotEnd, CONFIG.bandDotStart);
+  dots.visible = dotMat.opacity > 0.01;
 
+  // ---- Mesh (full colour PBR): base layer, always visible ----
   const meshMat = mesh.material as THREE.MeshStandardMaterial;
   meshMat.opacity = 1.0;
   mesh.visible = true;
 
+  // ---- Grayed 3D (near-middle transition): visible only in near-mid band ----
   const grayMat = grayMesh.material as THREE.MeshStandardMaterial;
-  grayMat.opacity = 0.35;
-  grayMesh.visible = true;
+  grayMat.opacity = bandPass(dist, CONFIG.bandGrayStart, CONFIG.bandMeshEnd, 80) * 0.35;
+  grayMesh.visible = grayMat.opacity > 0.01;
 
-  const cfg = BIOMES[currentBiome];
+  // Fog for depth cueing (biome colour).
   ;(scene as THREE.Scene).fog = new THREE.FogExp2(cfg.fogColor, 0.0018);
 }
 
