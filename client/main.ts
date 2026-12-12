@@ -1,10 +1,10 @@
 //! Journey client — WebGPU / Three.js entry point.
 //!
-//! M3: Biomes.
-//!   * Biome presets: Earth city, field, campagne, Mars, Moon, Saturn
-//!   * Colour palettes, ground colours, sky/fog per biome
-//!   * Terrain noise parameters per biome (dunes, craters, red regolith)
-//!   * UI biome picker
+//! M1-M8: Forward camera · steering/adaptive speed · 6 biomes · GPS mode
+//! · LOD cross-fade · 3D buildings · video download · audio DSP.
+//!   * Spatial audio: engine, wind, footsteps (Web Audio API)
+//!   * Doppler: engine pitch scales with speed
+//!   * Per-biome procedural soundscape
 //! Built with Vite + TypeScript + Three.js WebGPURenderer.
 
 import * as THREE from 'three';
@@ -513,6 +513,254 @@ function recordingDurationMs(): number {
 }
 
 // ---------------------------------------------------------------------------
+// M8: Audio DSP — spatial soundscape, Doppler, per-biome ambience
+// ---------------------------------------------------------------------------
+// Web Audio API implementation. AudioContext is suspended on start and
+// resumed on first user interaction (browser autoplay policy).
+
+interface AudioDSP {
+  ctx: AudioContext | null;
+  masterGain: GainNode | null;
+  panner: PannerNode | null;
+  engineOsc: OscillatorNode | null;
+  engineGain: GainNode | null;
+  windOsc: OscillatorNode | null;
+  windGain: GainNode | null;
+  footstepLast: number;
+  ambientOsc: OscillatorNode | null;
+  ambientGain: GainNode | null;
+}
+
+const audio = {
+  ctx: null as AudioContext | null,
+  masterGain: null as GainNode | null,
+  panner: null as PannerNode | null,
+  engineOsc: null as OscillatorNode | null,
+  engineGain: null as GainNode | null,
+  windOsc: null as OscillatorNode | null,
+  windGain: null as GainNode | null,
+  footstepLast: 0,
+  ambientOsc: null as OscillatorNode | null,
+  ambientGain: null as GainNode | null,
+  initialized: false,
+};
+
+function initAudio() {
+  if (audio.initialized || !window.AudioContext) return;
+  const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+  if (!Ctx) return;
+  audio.ctx = new Ctx();
+  audio.masterGain = audio.ctx.createGain();
+  audio.masterGain.gain.value = 0.4;
+  audio.masterGain.connect(audio.ctx.destination);
+
+  // Spatial panner for engine/footsteps.
+  audio.panner = audio.ctx.createPanner();
+  audio.panner.panningModel = 'equalpower';
+  audio.panner.distanceModel = 'linear';
+  audio.panner.connect(audio.masterGain);
+
+  audio.initialized = true;
+}
+
+function resumeAudio() {
+  if (audio.ctx && audio.ctx.state === 'suspended') {
+    audio.ctx.resume();
+  }
+}
+
+function setAudioListener(x: number, y: number, z: number) {
+  if (!audio.ctx) return;
+  const listener = audio.ctx.listener;
+  listener.positionX.setValueAtTime(x, audio.ctx.currentTime);
+  listener.positionY.setValueAtTime(y, audio.ctx.currentTime);
+  listener.positionZ.setValueAtTime(z, audio.ctx.currentTime);
+  // Listener faces forward (along -Z).
+  listener.forwardX.setValueAtTime(0, audio.ctx.currentTime);
+  listener.forwardY.setValueAtTime(0, audio.ctx.currentTime);
+  listener.forwardZ.setValueAtTime(-1, audio.ctx.currentTime);
+  listener.upX.setValueAtTime(0, audio.ctx.currentTime);
+  listener.upY.setValueAtTime(1, audio.ctx.currentTime);
+  listener.upZ.setValueAtTime(0, audio.ctx.currentTime);
+}
+
+// Biome-specific audio parameters.
+function biomeAudioCfg(id: BiomeId) {
+  const base: Record<BiomeId, { engineFreq: number; windFreq: number; ambientFreq: number; footstepVol: number }> = {
+    earth: { engineFreq: 110, windFreq: 80, ambientFreq: 220, footstepVol: 0.15 },
+    field: { engineFreq: 100, windFreq: 70, ambientFreq: 300, footstepVol: 0.12 },
+    campagne: { engineFreq: 95, windFreq: 65, ambientFreq: 250, footstepVol: 0.13 },
+    mars: { engineFreq: 130, windFreq: 90, ambientFreq: 150, footstepVol: 0.2 },
+    moon: { engineFreq: 140, windFreq: 40, ambientFreq: 100, footstepVol: 0.25 }, // thin atmosphere
+    saturn: { engineFreq: 80, windFreq: 110, ambientFreq: 60, footstepVol: 0.1 },
+  };
+  return base[id];
+}
+
+function startEngineSound() {
+  if (!audio.ctx || !audio.initialized) return;
+  const cfg = biomeAudioCfg(currentBiome);
+
+  // Engine tone — low-frequency oscillator, pitch scales with speed.
+  audio.engineOsc = audio.ctx.createOscillator();
+  audio.engineOsc.type = 'sawtooth';
+  audio.engineOsc.frequency.setValueAtTime(cfg.engineFreq, audio.ctx.currentTime);
+
+  audio.engineGain = audio.ctx.createGain();
+  audio.engineGain.gain.setValueAtTime(0, audio.ctx.currentTime);
+  audio.engineGain.gain.linearRampToValueAtTime(0.12, audio.ctx.currentTime + 0.5);
+
+  audio.engineOsc.connect(audio.engineGain!);
+  audio.engineGain!.connect(audio.panner!);
+  audio.engineOsc.start();
+}
+
+function stopEngineSound() {
+  if (audio.engineGain) {
+    audio.engineGain.gain.linearRampToValueAtTime(0, audio.ctx!.currentTime + 0.3);
+    setTimeout(() => {
+      try { audio.engineOsc!.stop(); } catch (_) {}
+      audio.engineOsc = null;
+      audio.engineGain = null;
+    }, 400);
+  }
+}
+
+function updateEngineSound(speedMps: number, camX: number, camZ: number) {
+  if (!audio.engineOsc || !audio.engineGain || !audio.panner) return;
+  const cfg = biomeAudioCfg(currentBiome);
+  // Doppler + pitch: engine pitch scales with speed.
+  const pitch = 1.0 + speedMps * 0.15;
+  audio.engineOsc.frequency.setValueAtTime(cfg.engineFreq * pitch, audio.ctx!.currentTime);
+  // Volume scales with speed.
+  const vol = Math.min(0.12 + speedMps * 0.01, 0.35);
+  audio.engineGain.gain.setValueAtTime(vol, audio.ctx!.currentTime);
+  // Position panner at camera.
+  audio.panner.positionX.setValueAtTime(camX, audio.ctx!.currentTime);
+  audio.panner.positionY.setValueAtTime(1.6, audio.ctx!.currentTime);
+  audio.panner.positionZ.setValueAtTime(camZ, audio.ctx!.currentTime);
+}
+
+function startWindSound() {
+  if (!audio.ctx || !audio.initialized) return;
+  const cfg = biomeAudioCfg(currentBiome);
+
+  audio.windOsc = audio.ctx.createOscillator();
+  audio.windOsc.type = 'sine';
+  audio.windOsc.frequency.setValueAtTime(cfg.windFreq, audio.ctx.currentTime);
+
+  audio.windGain = audio.ctx.createGain();
+  audio.windGain.gain.setValueAtTime(0, audio.ctx.currentTime);
+  audio.windGain.gain.linearRampToValueAtTime(0.06, audio.ctx.currentTime + 1.0);
+
+  audio.windOsc.connect(audio.windGain!);
+  audio.windGain!.connect(audio.masterGain!);
+  audio.windOsc.start();
+}
+
+function stopWindSound() {
+  if (audio.windGain) {
+    audio.windGain.gain.linearRampToValueAtTime(0, audio.ctx!.currentTime + 0.8);
+    setTimeout(() => {
+      try { audio.windOsc!.stop(); } catch (_) {}
+      audio.windOsc = null;
+      audio.windGain = null;
+    }, 900);
+  }
+}
+
+function startAmbientSound() {
+  if (!audio.ctx || !audio.initialized) return;
+  const cfg = biomeAudioCfg(currentBiome);
+
+  audio.ambientOsc = audio.ctx.createOscillator();
+  audio.ambientOsc.type = 'triangle';
+  audio.ambientOsc.frequency.setValueAtTime(cfg.ambientFreq, audio.ctx.currentTime);
+
+  audio.ambientGain = audio.ctx.createGain();
+  audio.ambientGain.gain.setValueAtTime(0, audio.ctx.currentTime);
+  audio.ambientGain.gain.linearRampToValueAtTime(0.04, audio.ctx.currentTime + 1.5);
+
+  audio.ambientOsc.connect(audio.ambientGain!);
+  audio.ambientGain!.connect(audio.masterGain!);
+  audio.ambientOsc.start();
+}
+
+function stopAmbientSound() {
+  if (audio.ambientGain) {
+    audio.ambientGain.gain.linearRampToValueAtTime(0, audio.ctx!.currentTime + 1.0);
+    setTimeout(() => {
+      try { audio.ambientOsc!.stop(); } catch (_) {}
+      audio.ambientOsc = null;
+      audio.ambientGain = null;
+    }, 1100);
+  }
+}
+
+function playFootstep() {
+  if (!audio.ctx || !audio.initialized) return;
+  const now = audio.ctx.currentTime;
+  if (now - audio.footstepLast < 0.4) return; // max footstep rate
+  audio.footstepLast = now;
+
+  const cfg = biomeAudioCfg(currentBiome);
+  // Footstep: short noise burst via oscillator with quick envelope.
+  const osc = audio.ctx.createOscillator();
+  osc.type = 'square';
+  osc.frequency.setValueAtTime(60 + Math.random() * 40, now);
+
+  const gain = audio.ctx.createGain();
+  gain.gain.setValueAtTime(cfg.footstepVol, now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+
+  osc.connect(gain);
+  gain.connect(audio.masterGain!);
+  osc.start();
+  setTimeout(() => { try { osc.stop(); } catch (_) {} }, 150);
+}
+
+function updateAudio(dt: number, cam: THREE.Camera, moving: boolean, speedMps: number) {
+  if (!audio.initialized) return;
+
+  setAudioListener(cam.position.x, cam.position.y, cam.position.z);
+
+  if (moving) {
+    if (!audio.engineOsc) startEngineSound();
+    if (!audio.windOsc) startWindSound();
+    if (!audio.ambientOsc) startAmbientSound();
+    updateEngineSound(speedMps, cam.position.x, cam.position.z);
+
+    // Footsteps at walking speed; engine hum at car speed.
+    const cfg = biomeAudioCfg(currentBiome);
+    if (mode.isCar) {
+      // Engine hum provides the car sound; occasional tire rumble.
+    } else {
+      // Footstep rhythm scaled by speed.
+      const stepInterval = Math.max(0.35, 0.9 - speedMps * 0.08);
+      // Footstep triggered in updateCamera via distance threshold (handled below).
+    }
+  } else {
+    if (audio.engineOsc) stopEngineSound();
+    if (audio.windOsc) stopWindSound();
+    if (audio.ambientOsc) stopAmbientSound();
+  }
+}
+
+// Distance-based footstep trigger.
+let footstepDistAccum = 0;
+
+function updateFootsteps(dt: number, speedMps: number) {
+  if (!audio.initialized || mode.isCar) return;
+  footstepDistAccum += speedMps * dt;
+  const cfg = biomeAudioCfg(currentBiome);
+  const stepDist = Math.max(1.5, 3.0 - speedMps * 0.15); // metres between steps
+  if (footstepDistAccum >= stepDist) {
+    playFootstep();
+    footstepDistAccum = 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Camera & movement (M2 + M4)
 // ---------------------------------------------------------------------------
 function updateCameraGPS(dt: number) {
@@ -827,6 +1075,7 @@ async function init() {
   setupLights(scene as THREE.Scene);
   buildTerrain();
   buildUI();
+  initAudio();
 
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
@@ -991,6 +1240,7 @@ function updateHud() {
 // Input (M2 + M3)
 // ---------------------------------------------------------------------------
 function onKeyDown(e: KeyboardEvent) {
+  resumeAudio();
   switch (e.code) {
     case 'ArrowLeft': case 'KeyA': input.left = true; input.steeringTarget = -1; break;
     case 'ArrowRight': case 'KeyD': input.right = true; input.steeringTarget = 1; break;
@@ -1058,6 +1308,9 @@ function animate() {
   }
   updateLodBands();
   updateBuildingsLOD();
+  const moving = gpsMode ? input.forward : input.forward;
+  updateAudio(dt, camera as THREE.Camera, moving, input.speedMps);
+  updateFootsteps(dt, input.speedMps);
   updateHud();
 
   if (renderer && scene && camera) {

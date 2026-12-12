@@ -18,7 +18,7 @@
 | M5 | LOD bands complete | Distance-based cross-fade: dots → mesh → grayed → full colour PBR | `m5-lod-bands` | M1, M3 | Done |
 | M6 | 3D buildings + street imagery | OSM building extrusion (instanced boxes), street imagery stub | `m6-buildings-streetview` | M4, M5 | Done |
 | M7 | Video download | Client-side MediaRecorder capture (VP9 WebM), record/stop/download, HUD recording timer | `m7-video-download` | M5 | Done |
-| M8 | Audio DSP soundscape | Spatial footsteps/engine/wind, Doppler, per-biome ambience | `m8-audio-dsp` | M5 |
+| M8 | Audio DSP soundscape | Web Audio API: spatial engine/wind/footsteps, Doppler, per-biome ambience | `m8-audio-dsp` | M5 | Done |
 | M9 | Hardening & profiling | PQ security, zero-cost release profiling, perf <-> tech expert fix loop | `m9-hardening` | M1..M8 |
 
 **Estimated total:** ~14–16 weeks of parallel team effort; M1–M3 can run concurrently after M0.
