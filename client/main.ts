@@ -224,6 +224,13 @@ const adaptive = {
 // M3 state
 let currentBiome: BiomeId = 'earth';
 
+// M4 state — GPS journey mode
+let gpsMode = false;
+let routePoints: [number, number][] = []; // lat/lon pairs from server
+let routeWaypointIdx = 0;                 // current point index along route
+let routeLine: THREE.Line | null = null;  // visual line on terrain
+let journeyPackage: any = null;           // full server response
+
 // ---------------------------------------------------------------------------
 // Noise (deterministic, seedable)
 // ---------------------------------------------------------------------------
@@ -260,6 +267,136 @@ function terrainHeight(x: number, z: number): number {
   const cfg = BIOMES[currentBiome];
   const rnd = seedRandom(0x12345678);
   return simplexHeight(x, z, rnd, cfg);
+}
+
+// ---------------------------------------------------------------------------
+// M4: GPS journey support
+// ---------------------------------------------------------------------------
+
+// Convert lat/lon to world x/z using a simple equirectangular projection.
+// 1 degree lat ≈ 111320 m; 1 degree lon ≈ 111320 * cos(lat) m.
+// We centre the world on point A so GPS journeys start near the origin.
+const EARTH_RADIUS_M = 111320;
+let gpsOriginLat = 0;
+let gpsOriginLon = 0;
+
+function gpsToWorld(lat: number, lon: number): [number, number] {
+  const latRad = (gpsOriginLat * Math.PI) / 180;
+  const x = ((lon - gpsOriginLon) * Math.PI / 180) * EARTH_RADIUS_M * Math.cos(latRad);
+  const z = -((lat - gpsOriginLat) * Math.PI / 180) * EARTH_RADIUS_M; // -z = north
+  return [x, z];
+}
+
+async function fetchJourneyPackage(latA: number, lonA: number, latB: number, lonB: number): Promise<any> {
+  const res = await fetch('http://localhost:3030/api/v1/journey', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ lat_a: latA, lon_a: lonA, lat_b: latB, lon_b: lonB }),
+  });
+  if (!res.ok) throw new Error(`Journey API failed: ${res.status}`);
+  return res.json();
+}
+
+function startGpsJourney(pkg: any) {
+  journeyPackage = pkg;
+  routePoints = pkg.polyline.map((p: [number, number]) => [p[0], p[1]]);
+  if (routePoints.length === 0) return;
+
+  // Centre world on point A.
+  gpsOriginLat = routePoints[0][0];
+  gpsOriginLon = routePoints[0][1];
+  routeWaypointIdx = 0;
+
+  if (camera) {
+    const [x, z] = gpsToWorld(routePoints[0][0], routePoints[0][1]);
+    const h = terrainHeight(x, z);
+    camera.position.set(x, h + (mode.isCar ? CONFIG.car.heightM : CONFIG.pedestrian.heightM), z);
+    // Look toward the next waypoint.
+    if (routePoints.length > 1) {
+      const [x1, z1] = gpsToWorld(routePoints[1][0], routePoints[1][1]);
+      camera.lookAt(x1, h + 5, z1);
+    }
+  }
+
+  drawRouteLine();
+  gpsMode = true;
+  input.forward = true; // auto-drive along route
+  updateHud();
+}
+
+function stopGpsJourney() {
+  gpsMode = false;
+  routePoints = [];
+  routeWaypointIdx = 0;
+  journeyPackage = null;
+  if (routeLine && scene) {
+    scene.remove(routeLine);
+    routeLine = null;
+  }
+  updateHud();
+}
+
+function drawRouteLine() {
+  if (!routePoints.length || !scene) return;
+  if (routeLine) {
+    scene.remove(routeLine);
+    routeLine = null;
+  }
+
+  const pts: number[] = [];
+  const hOffset = 2.0; // float slightly above terrain
+  for (const [lat, lon] of routePoints) {
+    const [x, z] = gpsToWorld(lat, lon);
+    const h = terrainHeight(x, z) + hOffset;
+    pts.push(x, h, z);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  const mat = new THREE.LineBasicMaterial({ color: 0xffd700, linewidth: 2 });
+  routeLine = new THREE.Line(geo, mat);
+  scene.add(routeLine);
+}
+
+function updateCameraGPS(dt: number) {
+  if (!camera || !routePoints.length) return;
+
+  const cam = camera as THREE.Camera;
+  const mcfg = mode.isCar ? CONFIG.car : CONFIG.pedestrian;
+  const bcfg = BIOMES[currentBiome];
+
+  // Advance along route at current speed.
+  const speed = input.speedMps * dt;
+  let distLeft = speed;
+
+  while (distLeft > 0 && routeWaypointIdx < routePoints.length - 1) {
+    const [x0, z0] = gpsToWorld(routePoints[routeWaypointIdx][0], routePoints[routeWaypointIdx][1]);
+    const [x1, z1] = gpsToWorld(routePoints[routeWaypointIdx + 1][0], routePoints[routeWaypointIdx + 1][1]);
+    const segLen = Math.hypot(x1 - x0, z1 - z0);
+
+    if (distLeft >= segLen) {
+      // Reach this waypoint, move to next.
+      routeWaypointIdx++;
+      distLeft -= segLen;
+    } else {
+      // Move partway along segment.
+      const t = distLeft / segLen;
+      const cx = x0 + (x1 - x0) * t;
+      const cz = z0 + (z1 - z0) * t;
+      const ch = terrainHeight(cx, cz);
+      cam.position.set(cx, ch + mcfg.heightM, cz);
+      cam.lookAt(x1, terrainHeight(x1, z1) + mcfg.heightM + 5, z1);
+      distLeft = 0;
+    }
+  }
+
+  // End of route: stop.
+  if (routeWaypointIdx >= routePoints.length - 1) {
+    input.forward = false;
+  }
+
+  // Adaptive speed from terrain ahead.
+  computeAdaptiveSpeed(dt);
 }
 
 // ---------------------------------------------------------------------------
@@ -391,10 +528,14 @@ function computeAdaptiveSpeed(dt: number): void {
 }
 
 // ---------------------------------------------------------------------------
-// Camera & movement (M2)
+// Camera & movement (M2 + M4)
 // ---------------------------------------------------------------------------
 function updateCamera(dt: number) {
   if (!camera) return;
+  if (gpsMode) {
+    updateCameraGPS(dt);
+    return;
+  }
 
   const cam = camera as THREE.Camera;
   const mcfg = mode.isCar ? CONFIG.car : CONFIG.pedestrian;
@@ -517,9 +658,19 @@ function buildUI() {
   const biomeOptions = Object.values(BIOMES)
     .map(b => `<option value="${b.id}">${b.label}</option>`).join('');
   hud.innerHTML = `
-    <div style="font-weight:800; letter-spacing:.09em; text-transform:uppercase; font-size:11px; opacity:.75; margin-bottom:8px">journey · M3 biomes</div>
+    <div style="font-weight:800; letter-spacing:.09em; text-transform:uppercase; font-size:11px; opacity:.75; margin-bottom:8px">journey · M3 biomes · M4 GPS</div>
     <div id="j-mode">mode: pedestrian · fictitious · earth</div>
     <div>biome: <select id="j-biome">${biomeOptions}</select></div>
+    <div id="j-gps" style="margin-top:8px; padding:6px; background:rgba(255,255,255,0.08); border-radius:6px; border:1px dashed rgba(255,255,255,0.3);">
+      <div style="font-size:11px; opacity:.8">GPS journey</div>
+      <input type="text" id="j-gps-lat-a" placeholder="lat A" style="width:44px; font-size:10px; padding:2px"/>
+      <input type="text" id="j-gps-lon-a" placeholder="lon A" style="width:44px; font-size:10px; padding:2px"/>
+      <input type="text" id="j-gps-lat-b" placeholder="lat B" style="width:44px; font-size:10px; padding:2px"/>
+      <input type="text" id="j-gps-lon-b" placeholder="lon B" style="width:44px; font-size:10px; padding:2px"/>
+      <button id="j-gps-go" style="font-size:10px; padding:2px 6px; cursor:pointer">go</button>
+      <button id="j-gps-stop" style="font-size:10px; padding:2px 6px; cursor:pointer; display:none">stop</button>
+      <div id="j-gps-status" style="font-size:10px; opacity:.7; margin-top:3px">idle</div>
+    </div>
     <div id="j-speed">speed: <span id="j-val">1.4</span> m/s &nbsp;<span id="j-kmh">(5.0 km/h)</span></div>
     <div id="j-adaptive">adaptive: <span id="j-adapt-val">on</span> &nbsp;|&nbsp; slope: <span id="j-slope">0.0°</span></div>
     <div id="j-controls">WASD/arrows: steer · +/-: speed · C: car/pedestrian · V: adaptive toggle</div>
@@ -531,6 +682,36 @@ function buildUI() {
   sel.addEventListener('change', () => {
     const id = sel.value as BiomeId;
     setBiome(id);
+  });
+
+  const goBtn = document.getElementById('j-gps-go') as HTMLButtonElement;
+  const stopBtn = document.getElementById('j-gps-stop') as HTMLButtonElement;
+  const statusEl = document.getElementById('j-gps-status') as HTMLDivElement;
+  goBtn.addEventListener('click', async () => {
+    const la = parseFloat((document.getElementById('j-gps-lat-a') as HTMLInputElement).value);
+    const lo = parseFloat((document.getElementById('j-gps-lon-a') as HTMLInputElement).value);
+    const lb = parseFloat((document.getElementById('j-gps-lat-b') as HTMLInputElement).value);
+    const lb2 = parseFloat((document.getElementById('j-gps-lon-b') as HTMLInputElement).value);
+    if (isNaN(la) || isNaN(lo) || isNaN(lb) || isNaN(lb2)) {
+      statusEl.textContent = 'invalid coords';
+      return;
+    }
+    statusEl.textContent = 'fetching…';
+    try {
+      const pkg = await fetchJourneyPackage(la, lo, lb, lb2);
+      startGpsJourney(pkg);
+      goBtn.style.display = 'none';
+      stopBtn.style.display = 'inline-block';
+      statusEl.textContent = `route: ${pkg.polyline.length} pts`;
+    } catch (e) {
+      statusEl.textContent = 'error: ' + (e as Error).message;
+    }
+  });
+  stopBtn.addEventListener('click', () => {
+    stopGpsJourney();
+    goBtn.style.display = 'inline-block';
+    stopBtn.style.display = 'none';
+    statusEl.textContent = 'idle';
   });
 }
 
@@ -634,7 +815,10 @@ function animate() {
   const dt = Math.min((now - lastFrameTime) / 1000, 0.05);
   lastFrameTime = now;
 
-  if (input.forward) {
+  if (gpsMode) {
+    updateCamera(dt); // updateCamera dispatches to updateCameraGPS internally
+    computeAdaptiveSpeed(dt);
+  } else if (input.forward) {
     computeAdaptiveSpeed(dt);
     updateCamera(dt);
   } else {
