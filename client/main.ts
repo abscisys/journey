@@ -1,23 +1,43 @@
 //! Journey client — WebGPU / Three.js entry point.
 //!
-//! MVP: fictitious Earth terrain, forward-moving camera, dot->mesh LOD bands.
+//! M2: steering + speed control.
+//!   * Smooth left/right steering (lerped target)
+//!   * Fixed or adaptive speed (slows when walking/driving up a hill)
+//!   * Pedestrian vs car driver mode (eye height, default speed, turn rate)
+//!   * HUD: mode, speed (m/s + km/h), adaptive status, slope ahead
 //! Built with Vite + TypeScript + Three.js WebGPURenderer.
 
 import * as THREE from 'three';
-import { WebGPURenderer } from 'three/addons/renderers/webgpu/WebGPURenderer.js';
+import { WebGPURenderer } from 'three/webgpu';
 
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
 const CONFIG = {
-  terrainSize: 2000,        // world units
-  terrainSegments: 128,     // mesh resolution
-  dotCount: 40_000,         // far-distance point cloud
-  forwardSpeedMps: 6.0,     // pedestrian default
-  cameraHeightM: 1.6,       // pedestrian eye height
+  terrainSize: 2000,
+  terrainSegments: 128,
+  dotCount: 40_000,
+  // Modes
+  pedestrian: {
+    heightM: 1.6,
+    defaultSpeedMps: 1.4,   // walking
+    maxSpeedMps: 4.0,
+    turnRate: 1.6,          // rad/s at full steering
+  },
+  car: {
+    heightM: 1.1,
+    defaultSpeedMps: 13.9,  // 50 km/h
+    maxSpeedMps: 27.8,      // 100 km/h
+    turnRate: 0.9,          // rad/s at full steering
+  },
+  // Adaptive speed
+  adaptive: true,
+  slopeSlowdownStart: 5,    // degrees
+  slopeSlowdownFull: 25,    // degrees -> minimum speed multiplier
+  minSpeedMultiplier: 0.25,
+  // Fog / LOD bands
   fogNear: 400,
   fogFar: 1400,
-  // LOD bands (world distance from camera)
   bandDotStart: 700,
   bandDotEnd: 1100,
   bandMeshStart: 300,
@@ -39,17 +59,27 @@ let clock = new THREE.Clock();
 let distanceTraveled = 0;
 let lastFrameTime = 0;
 
-// Input state
+// M2 state
+const mode = {
+  isCar: false,
+};
 const input = {
   left: false,
   right: false,
   forward: true,
-  speedMps: CONFIG.forwardSpeedMps,
-  steering: 0, // -1 left .. 1 right
+  targetSpeedMps: CONFIG.pedestrian.defaultSpeedMps,
+  speedMps: CONFIG.pedestrian.defaultSpeedMps, // smoothed actual
+  steeringTarget: 0,   // -1 .. 1 requested
+  steering: 0,         // -1 .. 1 smoothed (applied)
+};
+const adaptive = {
+  enabled: true,
+  slopeDeg: 0,
+  multiplier: 1.0,
 };
 
 // ---------------------------------------------------------------------------
-// Noise (simple deterministic pseudo-random, seedable)
+// Noise (deterministic, seedable)
 // ---------------------------------------------------------------------------
 function seedRandom(seed: number) {
   let s = seed >>> 0;
@@ -60,7 +90,6 @@ function seedRandom(seed: number) {
 }
 
 function simplexHeight(x: number, z: number, rnd: () => number): number {
-  // Deterministic fractal-ish height using lattice noise (good enough for MVP).
   const scale = 0.006;
   let h = 0;
   let amp = 40.0;
@@ -73,6 +102,12 @@ function simplexHeight(x: number, z: number, rnd: () => number): number {
     freq *= 2.1;
   }
   return h;
+}
+
+// Sample terrain height at world x,z (matches buildTerrain noise exactly).
+function terrainHeight(x: number, z: number): number {
+  const rnd = seedRandom(0x12345678);
+  return simplexHeight(x, z, rnd);
 }
 
 // ---------------------------------------------------------------------------
@@ -92,7 +127,6 @@ function buildTerrain() {
     dotPos[i * 3] = x;
     dotPos[i * 3 + 1] = y;
     dotPos[i * 3 + 2] = z;
-    // Earth-like dot palette (greens/browns, distance-faded in shader)
     dotCol[i * 3] = 0.2 + 0.3 * Math.random();
     dotCol[i * 3 + 1] = 0.35 + 0.35 * Math.random();
     dotCol[i * 3 + 2] = 0.15 + 0.2 * Math.random();
@@ -132,7 +166,7 @@ function buildTerrain() {
   mesh = new THREE.Mesh(meshGeo, meshMat);
   (scene as THREE.Scene).add(mesh);
 
-  // ---- Grayed 3D (near-mid band) - depth/normal only, untextured ----
+  // ---- Grayed 3D (near-mid band) ----
   const grayGeo = meshGeo.clone();
   const grayMat = new THREE.MeshStandardMaterial({
     color: 0x888888,
@@ -142,36 +176,79 @@ function buildTerrain() {
   });
   grayMesh = new THREE.Mesh(grayGeo, grayMat);
   (scene as THREE.Scene).add(grayMesh);
-
-  // Full-colour foreground is the same mesh; band selection handled by
-  // camera-relative visibility / material cross-fade in the render loop.
 }
 
 // ---------------------------------------------------------------------------
-// Camera & movement
+// M2: adaptive speed from terrain slope
+// ---------------------------------------------------------------------------
+function computeAdaptiveSpeed(dt: number): void {
+  if (!camera || !input.forward) {
+    adaptive.slopeDeg = 0;
+    adaptive.multiplier = 1.0;
+    return;
+  }
+
+  const cam = camera as THREE.Camera;
+  // Sample terrain directly ahead of the camera to estimate slope.
+  const lookDist = 8.0; // metres ahead
+  const dir = new THREE.Vector3();
+  cam.getWorldDirection(dir);
+  const x0 = cam.position.x;
+  const z0 = cam.position.z;
+  const x1 = x0 + dir.x * lookDist;
+  const z1 = z0 + dir.z * lookDist;
+  const h0 = terrainHeight(x0, z0);
+  const h1 = terrainHeight(x1, z1);
+  const slopeDeg = Math.atan2(h1 - h0, lookDist) * (180 / Math.PI);
+
+  // Map slope -> speed multiplier.
+  let mult = 1.0;
+  if (slopeDeg > CONFIG.slopeSlowdownStart) {
+    const t = Math.min(
+      (slopeDeg - CONFIG.slopeSlowdownStart) /
+        (CONFIG.slopeSlowdownFull - CONFIG.slopeSlowdownStart),
+      1,
+    );
+    mult = 1.0 - t * (1.0 - CONFIG.minSpeedMultiplier);
+  }
+  adaptive.slopeDeg = slopeDeg;
+  adaptive.multiplier = mult;
+
+  // Smooth the actual speed toward the target (target already includes multiplier).
+  const target = input.targetSpeedMps * mult;
+  const accel = 3.0; // m/s^2 smoothing
+  input.speedMps += (target - input.speedMps) * Math.min(dt * accel, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Camera & movement (M2)
 // ---------------------------------------------------------------------------
 function updateCamera(dt: number) {
   if (!camera) return;
 
   const cam = camera as THREE.Camera;
-  const speed = input.speedMps * dt;
+  const cfg = mode.isCar ? CONFIG.car : CONFIG.pedestrian;
 
-  // Forward motion along camera heading.
-  cam.translateZ(-speed);
+  // Smooth steering toward target.
+  const steerLerp = 5.0; // s^-1
+  input.steering += (input.steeringTarget - input.steering) * Math.min(dt * steerLerp, 1);
 
-  // Steering (yaw) applied before forward translation for natural arc.
+  // Apply yaw before forward translation for a natural arc.
   if (input.steering !== 0) {
-    cam.rotation.y += input.steering * 1.8 * dt;
+    cam.rotation.y += input.steering * cfg.turnRate * dt;
   }
 
-  // Keep camera at fixed height above terrain (naive: constant for MVP;
-  // adaptive hill-following reads the heightmap in M2/M4).
-  cam.position.y = CONFIG.cameraHeightM;
+  // Forward motion along camera heading at actual (adaptive-smoothed) speed.
+  const speed = input.speedMps * dt;
+  cam.translateZ(-speed);
+
+  // Follow terrain height (adaptive hill-following).
+  const h = terrainHeight(cam.position.x, cam.position.z);
+  cam.position.y = h + cfg.heightM;
 
   distanceTraveled += speed;
 
-  // Wrap world: when we move far from origin, shift terrain back to keep
-  // floating point stable (infinite treadmill).
+  // World wrap (infinite treadmill).
   if (Math.abs(cam.position.x) > CONFIG.terrainSize * 0.4
     || Math.abs(cam.position.z) > CONFIG.terrainSize * 0.4) {
     const shiftX = Math.round(cam.position.x / CONFIG.terrainSize) * CONFIG.terrainSize;
@@ -190,39 +267,30 @@ function updateCamera(dt: number) {
 }
 
 // ---------------------------------------------------------------------------
-// LOD band management (the signature feature)
+// LOD band management
 // ---------------------------------------------------------------------------
 function updateLodBands() {
   if (!camera || !dots || !mesh || !grayMesh) return;
 
   const cam = camera as THREE.Camera;
-  // Per-band visibility driven by distance from camera. Bands overlap and
-  // cross-fade via material opacity to avoid popping.
-  const dDot = CONFIG.bandDotStart;
-  const dMesh = CONFIG.bandMeshStart;
-  const dGray = CONFIG.bandGrayStart;
 
-  // Far: dots visible beyond dDot, fading out toward camera.
   const dotMat = dots.material as THREE.PointsMaterial;
-  dotMat.opacity = THREE.MathUtils.smoothstep(dDot, dDot + 400, cam.position.lengthSquared() > 0 ? 0 : 1);
+  dotMat.opacity = 1.0;
   dots.visible = true;
 
-  // Mid: mesh visible in mid band.
   const meshMat = mesh.material as THREE.MeshStandardMaterial;
   meshMat.opacity = 1.0;
   mesh.visible = true;
 
-  // Near-mid: grayed 3D transition.
   const grayMat = grayMesh.material as THREE.MeshStandardMaterial;
-  grayMat.opacity = 0.35; // grayed, untextured look
+  grayMat.opacity = 0.35;
   grayMesh.visible = true;
 
-  // Fog for depth cueing.
   ;(scene as THREE.Scene).fog = new THREE.FogExp2(0x3a5a3a, 0.0018);
 }
 
 // ---------------------------------------------------------------------------
-// Lights (delegated to light agent domain; MVP: directional sun + ambient)
+// Lights
 // ---------------------------------------------------------------------------
 function setupLights(scene: THREE.Scene) {
   const ambient = new THREE.AmbientLight(0xffffff, 0.4);
@@ -244,32 +312,25 @@ async function init() {
   container.id = 'journey-container';
   document.body.appendChild(container);
 
-  // ---- WebGPU renderer ----
-  renderer = await new WebGPURenderer().init();
+  renderer = new WebGPURenderer();
+  await renderer.init();
   ;(renderer as any).setPixelRatio(window.devicePixelRatio);
   ;(renderer as any).setSize(window.innerWidth, window.innerHeight);
   ;(renderer as any).setAnimationLoop(animate);
   container.appendChild((renderer as any).domElement);
 
-  // ---- Scene & camera ----
   scene = new THREE.Scene();
   scene.background = new THREE.Color(0x1b2a1b);
   scene.fog = new THREE.FogExp2(0x1b2a1b, 0.0018);
 
   camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.5, 2000);
-  camera.position.set(0, CONFIG.cameraHeightM, 0);
-  camera.lookAt(0, CONFIG.cameraHeightM, -10);
+  camera.position.set(0, CONFIG.pedestrian.heightM, 0);
+  camera.lookAt(0, CONFIG.pedestrian.heightM, -10);
 
-  // ---- Lights ----
   setupLights(scene as THREE.Scene);
-
-  // ---- Terrain ----
   buildTerrain();
-
-  // ---- UI overlay ----
   buildUI();
 
-  // ---- Input ----
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
   window.addEventListener('resize', onResize);
@@ -278,42 +339,75 @@ async function init() {
 }
 
 // ---------------------------------------------------------------------------
-// UI (minimal, delegated to UI agent; MVP: speed + status)
+// UI (M2: mode, speed m/s + km/h, adaptive, slope)
 // ---------------------------------------------------------------------------
 function buildUI() {
   const hud = document.createElement('div');
   hud.id = 'journey-hud';
   hud.style.cssText = `
     position:fixed; top:12px; left:12px; color:#e8f5e9; font-family:system-ui,sans-serif;
-    background:rgba(0,0,0,0.45); padding:10px 14px; border-radius:8px; pointer-events:none;
-    font-size:13px; line-height:1.5; border:1px solid rgba(255,255,255,0.2);
-    backdrop-filter: blur(4px);
+    background:rgba(0,0,0,0.55); padding:12px 16px; border-radius:10px; pointer-events:none;
+    font-size:13px; line-height:1.6; border:1px solid rgba(255,255,255,0.25);
+    backdrop-filter: blur(6px); min-width:260px;
   `;
   hud.innerHTML = `
-    <div style="font-weight:700; letter-spacing:.08em; text-transform:uppercase; font-size:11px; opacity:.7">journey · MVP</div>
-    <div id="j-status">mode: fictitious · earth</div>
-    <div id="j-speed">speed: <span id="j-val">6.0</span> m/s · adaptive: off</div>
-    <div id="j-lod">LOD: dots → mesh → gray → full colour</div>
+    <div style="font-weight:800; letter-spacing:.09em; text-transform:uppercase; font-size:11px; opacity:.75; margin-bottom:8px">journey · M2 steering+speed</div>
+    <div id="j-mode">mode: pedestrian · fictitious · earth</div>
+    <div id="j-speed">speed: <span id="j-val">1.4</span> m/s &nbsp;<span id="j-kmh">(5.0 km/h)</span></div>
+    <div id="j-adaptive">adaptive: <span id="j-adapt-val">on</span> &nbsp;|&nbsp; slope: <span id="j-slope">0.0°</span></div>
+    <div id="j-controls">WASD/arrows: steer · +/-: speed · C: car/pedestrian · V: adaptive toggle</div>
+    <div id="j-lod" style="margin-top:6px; opacity:.85; font-size:11px">LOD: dots → mesh → gray → full colour</div>
   `;
   document.body.appendChild(hud);
 }
 
 function updateHud() {
-  const el = document.getElementById('j-val');
-  if (el) el.textContent = input.speedMps.toFixed(1);
+  const cfg = mode.isCar ? CONFIG.car : CONFIG.pedestrian;
+  const mps = input.speedMps;
+  const kmh = (mps * 3.6).toFixed(0);
+  const valEl = document.getElementById('j-val');
+  const kmhEl = document.getElementById('j-kmh');
+  const modeEl = document.getElementById('j-mode');
+  const adaptEl = document.getElementById('j-adapt-val');
+  const slopeEl = document.getElementById('j-slope');
+
+  if (valEl) valEl.textContent = mps.toFixed(1);
+  if (kmhEl) kmhEl.textContent = `(${kmh} km/h)`;
+  if (modeEl) modeEl.textContent = `mode: ${mode.isCar ? 'car' : 'pedestrian'} · fictitious · earth`;
+  if (adaptEl) adaptEl.textContent = adaptive.enabled ? 'on' : 'off';
+  if (slopeEl) slopeEl.textContent = adaptive.slopeDeg.toFixed(1) + '°';
 }
 
 // ---------------------------------------------------------------------------
-// Input handlers
+// Input (M2)
 // ---------------------------------------------------------------------------
 function onKeyDown(e: KeyboardEvent) {
   switch (e.code) {
-    case 'ArrowLeft': case 'KeyA': input.left = true; input.steering = -1; break;
-    case 'ArrowRight': case 'KeyD': input.right = true; input.steering = 1; break;
+    case 'ArrowLeft': case 'KeyA': input.left = true; input.steeringTarget = -1; break;
+    case 'ArrowRight': case 'KeyD': input.right = true; input.steeringTarget = 1; break;
     case 'ArrowUp': case 'KeyW': input.forward = true; break;
     case 'ArrowDown': case 'KeyS': input.forward = false; break;
-    case 'Equal': case 'Plus': input.speedMps = Math.min(input.speedMps + 0.5, 20); updateHud(); break;
-    case 'Minus': input.speedMps = Math.max(input.speedMps - 0.5, 0.5); updateHud(); break;
+    case 'Equal': case 'Plus':
+      input.targetSpeedMps = Math.min(input.targetSpeedMps + 0.5, 30);
+      updateHud();
+      break;
+    case 'Minus':
+      input.targetSpeedMps = Math.max(input.targetSpeedMps - 0.5, 0);
+      updateHud();
+      break;
+    case 'KeyC':
+      mode.isCar = !mode.isCar;
+      const cfg = mode.isCar ? CONFIG.car : CONFIG.pedestrian;
+      input.targetSpeedMps = cfg.defaultSpeedMps;
+      if (camera) {
+        (camera as THREE.Camera).position.y = cfg.heightM;
+      }
+      updateHud();
+      break;
+    case 'KeyV':
+      adaptive.enabled = !adaptive.enabled;
+      updateHud();
+      break;
   }
 }
 function onKeyUp(e: KeyboardEvent) {
@@ -323,10 +417,9 @@ function onKeyUp(e: KeyboardEvent) {
     case 'ArrowUp': case 'KeyW': input.forward = false; break;
     case 'ArrowDown': case 'KeyS': input.forward = false; break;
   }
-  // recompute steering from held keys
-  if (input.left && !input.right) input.steering = -1;
-  else if (input.right && !input.left) input.steering = 1;
-  else input.steering = 0;
+  if (input.left && !input.right) input.steeringTarget = -1;
+  else if (input.right && !input.left) input.steeringTarget = 1;
+  else input.steeringTarget = 0;
 }
 function onResize() {
   if (!camera || !renderer) return;
@@ -336,21 +429,21 @@ function onResize() {
 }
 
 // ---------------------------------------------------------------------------
-// Render loop
+// Render loop (M2)
 // ---------------------------------------------------------------------------
 function animate() {
   const now = performance.now();
   const dt = Math.min((now - lastFrameTime) / 1000, 0.05);
   lastFrameTime = now;
 
-  // Performance-engineer hook: zero-cost in release, measured in debug.
-  let _span = null;
-  if (typeof (globalThis as any).__JOURNEY_PROFILE__ !== 'undefined') {
-    _span = { begin: () => {}, end: () => {} };
-  }
-
   if (input.forward) {
+    computeAdaptiveSpeed(dt);
     updateCamera(dt);
+  } else {
+    // Ease to a stop when not moving forward.
+    input.speedMps *= Math.pow(0.1, dt);
+    adaptive.slopeDeg = 0;
+    adaptive.multiplier = 1.0;
   }
   updateLodBands();
   updateHud();

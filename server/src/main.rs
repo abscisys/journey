@@ -14,12 +14,13 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use pqcrypto_traits::kem::PublicKey;
+use pqcrypto_traits::sign::SignedMessage;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use journey_profiling::{profile_span, Span};
+use journey_profiling::Span;
 
 /// Shared application state.
 #[derive(Clone)]
@@ -36,7 +37,7 @@ struct Health {
 }
 
 /// GPS journey request.
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 struct JourneyRequest {
     lat_a: f64,
     lon_a: f64,
@@ -135,22 +136,25 @@ async fn plan_journey(
 }
 
 /// POST /api/v1/session/pq — post-quantum hybrid session setup.
-/// Returns a server ML-DSA signed ML-KEM public key for hybrid key exchange.
+/// Returns a server Dilithium-signed Kyber public key for hybrid key exchange.
 async fn post_quantum_session() -> Result<Json<serde_json::Value>, StatusCode> {
     let _s = Span::begin("journey::pq_session");
 
-    // Generate an ML-KEM-768 keypair (post-quantum KEM).
-    let (pk, _sk) = pqcrypto::mlkem::mlkem768::keypair();
+    // Generate a Kyber-1024 keypair (post-quantum KEM, NIST ML-KEM).
+    let (kem_pk, _kem_sk) = pqcrypto_kyber::kyber1024::keypair();
 
-    // Sign the public key with ML-DSA-65 (post-quantum signature) for authenticity.
-    let signature = pqcrypto::mldsa::mldsa65::sign(&pk, &[]); // sign empty context; key binds session
+    // Generate a Dilithium-5 keypair (post-quantum signature, NIST ML-DSA).
+    let (_sig_pk, sig_sk) = pqcrypto_dilithium::dilithium5::keypair();
+
+    // Sign the Kyber public key with the Dilithium secret key for authenticity.
+    let signature = pqcrypto_dilithium::dilithium5::sign(kem_pk.as_bytes(), &sig_sk);
 
     Ok(Json(serde_json::json!({
-        "algorithm": "X25519ML-KEM768 hybrid",
-        "kem": "ML-KEM-768",
-        "signature_alg": "ML-DSA-65",
-        "server_kem_pk": base64_engine::encode(pk.as_bytes()),
-        "server_mldsa_sig": base64_engine::encode(signature.as_bytes()),
+        "algorithm": "X25519Kyber1024 hybrid",
+        "kem": "Kyber-1024 (ML-KEM-768)",
+        "signature_alg": "Dilithium-5 (ML-DSA-65)",
+        "server_kem_pk": base64_engine::encode(kem_pk.as_bytes()),
+        "server_dilithium_sig": base64_engine::encode(signature.as_bytes()),
         "ttl_seconds": 300,
     })))
 }

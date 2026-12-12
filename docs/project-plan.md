@@ -12,7 +12,7 @@
 |----|-----------|--------------------------------|--------|------------|
 | M0 | Project scaffold + harness | Repo, .gitignore, CI, docs, agent review templates | `m0-scaffold` | — |
 | M1 | MVP: fictitious Earth forward journey | Browser page: forward-only camera, dot→mesh LOD, live WebGPU render, Rust health API | `m1-mvp-earth-forward` | M0 |
-| M2 | Steering + speed control | Left/right input, fixed & adaptive (slope) speed | `m2-steering-speed` | M1 |
+| M2 | Steering + speed control | Smooth steering, fixed & adaptive (slope) speed, car/pedestrian mode, HUD | `m2-steering-speed` | M1 | Done |
 | M3 | Biomes | Field, campagne, Mars, Moon, Saturn palettes + skyboxes | `m3-biomes` | M1 |
 | M4 | GPS mode — route + elevation + satellite | Real journey from 2 GPS coords: route, elevation profile, satellite texture | `m4-gps-route-imagery` | M1, M3 |
 | M5 | LOD bands complete | Grayed 3D transition band + full-colour PBR foreground | `m5-lod-bands` | M1, M3 |

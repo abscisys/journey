@@ -11,12 +11,19 @@
 
 use std::time::Instant;
 
-/// A named profiling span. Entering records a start instant (debug only).
+/// A named profiling span.
+///
+/// In debug builds it records a name + start instant. In release it is a
+/// zero-sized type whose methods compile to no-ops.
+#[cfg(debug_assertions)]
 pub struct Span {
-    #[cfg(debug_assertions)]
-    name: &'static str,
-    #[cfg(debug_assertions)]
-    start: Instant,
+    pub name: &'static str,
+    pub start: Instant,
+}
+
+#[cfg(not(debug_assertions))]
+pub struct Span {
+    pub _private: (),
 }
 
 impl Span {
@@ -48,9 +55,6 @@ impl Span {
         }
     }
 }
-
-#[cfg(not(debug_assertions))]
-struct Span { _private: () }
 
 /// Convenience macro: profile a block of code.
 #[macro_export]

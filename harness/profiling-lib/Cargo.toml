@@ -3,6 +3,7 @@
 # #[cfg(not(debug_assertions))]. In debug builds it collects frame/timing
 # spans used by the performance engineer and technology experts.
 
+[package]
 name = "journey-profiling"
 version = "0.1.0"
 edition = "2021"
@@ -12,12 +13,6 @@ description = "Zero-cost release profiling harness for the Journey open-world ge
 [dependencies]
 # No runtime deps: in release every public fn is a `#[inline(always)]` no-op.
 # This keeps the binary clean while preserving call sites for debug builds.
-
-[profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
-panic = "abort"
 
 [profile.debug]
 opt-level = 0
