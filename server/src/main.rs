@@ -8,24 +8,72 @@
 //!   * Zero-cost profiling instrumentation
 
 use axum::{
-    extract::State,
+    extract::{Request, State},
     http::StatusCode,
-    response::Json,
+    middleware::{self, Next},
+    response::{IntoResponse, Json},
     routing::{get, post},
     Router,
 };
 use pqcrypto_traits::kem::PublicKey;
 use pqcrypto_traits::sign::SignedMessage;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
-
 use journey_profiling::Span;
+// CSP headers are deployed at the edge/reverse-proxy layer (see deployment docs).
 
 /// Shared application state.
 #[derive(Clone)]
 struct AppState {
     version: &'static str,
+    rate_limiter: RateLimiter,
+}
+
+/// Simple in-memory rate limiter: token bucket per client IP.
+#[derive(Clone, Default)]
+struct RateLimiter {
+    buckets: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
+}
+
+impl RateLimiter {
+    fn check(&self, ip: &str) -> bool {
+        let now = Instant::now();
+        let mut buckets = self.buckets.lock().unwrap();
+        let (refill_time, tokens) = buckets.entry(ip.to_string()).or_insert((now, 10));
+        // Refill 10 tokens per second.
+        let elapsed = now.duration_since(*refill_time).as_secs_f32();
+        *tokens = 10u32.min((*tokens as f32 + elapsed * 10.0) as u32);
+        *refill_time = now;
+        if *tokens > 0 {
+            *tokens -= 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Rate-limiting middleware: returns 429 when bucket is empty.
+async fn rate_limit_middleware(
+    State(limiter): State<RateLimiter>,
+    req: Request,
+    next: Next,
+) -> Result<impl IntoResponse, StatusCode> {
+    let ip = req
+        .extensions()
+        .get::<std::net::SocketAddr>()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    if !limiter.check(&ip) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    Ok(next.run(req).await)
 }
 
 /// Health response.
@@ -73,12 +121,16 @@ async fn main() {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    let state = AppState { version: env!("CARGO_PKG_VERSION") };
+    let state = AppState {
+        version: env!("CARGO_PKG_VERSION"),
+        rate_limiter: RateLimiter::default(),
+    };
 
     let app = Router::new()
         .route("/health", get(health))
         .route("/api/v1/journey", post(plan_journey))
         .route("/api/v1/session/pq", post(post_quantum_session))
+        .layer(middleware::from_fn_with_state(state.rate_limiter.clone(), rate_limit_middleware))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3030").await.unwrap();

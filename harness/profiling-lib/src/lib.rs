@@ -9,8 +9,6 @@
 #![allow(dead_code)]
 #![allow(unused_variables)]
 
-use std::time::Instant;
-
 /// A named profiling span.
 ///
 /// In debug builds it records a name + start instant. In release it is a
