@@ -1,0 +1,15 @@
+# Journey — root workspace
+# Rust server lives under /server; the zero-cost profiling lib under /harness/profiling-lib.
+
+[workspace]
+members = [
+  "server",
+  "harness/profiling-lib",
+]
+resolver = "2"
+
+[workspace.profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

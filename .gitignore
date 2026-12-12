@@ -1,0 +1,43 @@
+# Journey — .gitignore
+# Stack: Rust server + TypeScript/WebGPU client
+
+# --- Rust ---
+/target/
+**/Cargo.lock
+*.rs.bak
+
+# --- Node / Web ---
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+package-lock.json
+.pnpm-store/
+dist/
+build/
+*.local
+
+# --- IDE ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# --- OS ---
+desktop.ini
+.env
+.env.local
+.env.*.local
+
+# --- Logs / tmp ---
+*.log
+logs/
+tmp/
+temp/
+
+# --- Rust build artifacts (extra) ---
+*.d
+*.pdb

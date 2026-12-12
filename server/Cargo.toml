@@ -1,0 +1,33 @@
+# Journey server — Rust (axum + tokio)
+# Post-quantum ready, async, Rayon-parallel tile pipeline.
+
+[package]
+name = "journey-server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.5", features = ["cors", "trace", "timeout"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# Profiling (zero-cost in release)
+journey-profiling = { path = "../../harness/profiling-lib" }
+
+# Post-quantum cryptography (hybrid with classical)
+# pqcrypto provides ML-KEM / ML-DSA without C dependencies.
+pqcrypto = { version = "0.13", default-features = false, features = ["ml-kem-768", "ml-dsa-65"] }
+
+[dev-dependencies]
+tower-http-test = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

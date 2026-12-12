@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Journey — Open-World Generator</title>
+    <meta name="description" content="First-person 3D journey generator: fictitious & GPS-driven landscapes with distance-based LOD." />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <style>
+      body { margin: 0; overflow: hidden; background: #000; font-family: system-ui, sans-serif; }
+      #journey-container { width: 100vw; height: 100vh; display: block; }
+    </style>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "./node_modules/three/build/three.module.js",
+          "three/addons/": "./node_modules/three/examples/jsm/"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <div id="journey-container"></div>
+    <script type="module">
+      import './main.ts';
+    </script>
+  </body>
+</html>
