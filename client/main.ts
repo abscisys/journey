@@ -231,6 +231,10 @@ let routeWaypointIdx = 0;                 // current point index along route
 let routeLine: THREE.Line | null = null;  // visual line on terrain
 let journeyPackage: any = null;           // full server response
 
+// M6 state — 3D buildings
+let buildings: THREE.InstancedMesh | null = null;
+let buildingData: Array<{ x: number; z: number; h: number; s: number }> = [];
+
 // ---------------------------------------------------------------------------
 // Noise (deterministic, seedable)
 // ---------------------------------------------------------------------------
@@ -319,6 +323,7 @@ function startGpsJourney(pkg: any) {
   }
 
   drawRouteLine();
+  buildBuildings(pkg.buildings || []);
   gpsMode = true;
   input.forward = true; // auto-drive along route
   updateHud();
@@ -333,6 +338,7 @@ function stopGpsJourney() {
     scene.remove(routeLine);
     routeLine = null;
   }
+  removeBuildings();
   updateHud();
 }
 
@@ -356,6 +362,68 @@ function drawRouteLine() {
   const mat = new THREE.LineBasicMaterial({ color: 0xffd700, linewidth: 2 });
   routeLine = new THREE.Line(geo, mat);
   scene.add(routeLine);
+}
+
+// ---------------------------------------------------------------------------
+// M6: 3D buildings (instanced boxes with LOD)
+// ---------------------------------------------------------------------------
+function buildBuildings(raw: any[]) {
+  if (!scene) return;
+  // Remove existing buildings.
+  if (buildings) {
+    scene.remove(buildings);
+    buildings = null;
+  }
+  buildingData = [];
+
+  const maxBuildings = 256; // cap for MVP
+  const count = Math.min(raw.length, maxBuildings);
+
+  if (count === 0) return;
+
+  const geo = new THREE.BoxGeometry(1, 1, 1);
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0x7a8b99,
+    roughness: 0.8,
+    metalness: 0.1,
+    flatShading: true,
+  });
+  buildings = new THREE.InstancedMesh(geo, mat, count);
+  buildings.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+
+  const dummy = new THREE.Object3D();
+  for (let i = 0; i < count; i++) {
+    const b = raw[i];
+    const [x, z] = gpsToWorld(b.lat, b.lon);
+    const h = terrainHeight(x, z);
+    buildingData.push({ x, z, h: b.height_m, s: b.size_m });
+
+    dummy.position.set(x, h + b.height_m / 2, z);
+    dummy.scale.set(b.size_m, b.height_m, b.size_m);
+    dummy.updateMatrix();
+    buildings.setMatrixAt(i, dummy.matrix);
+  }
+  buildings.instanceMatrix.needsUpdate = true;
+  scene.add(buildings);
+}
+
+function removeBuildings() {
+  if (buildings && scene) {
+    scene.remove(buildings);
+    buildings = null;
+  }
+  buildingData = [];
+}
+
+function updateBuildingsLOD() {
+  if (!camera || !buildings) return;
+  const cam = camera as THREE.Camera;
+  // Per-instance LOD: fade buildings that are far from camera.
+  // For MVP we use a simple distance threshold on the instanced mesh visibility.
+  // A full per-instance fade would require a custom shader (post-M5 backlog).
+  const distThreshold = 900;
+  const far = cam.position.length() > distThreshold;
+  buildings.visible = !far;
 }
 
 function updateCameraGPS(dt: number) {
@@ -862,6 +930,7 @@ function animate() {
     adaptive.multiplier = 1.0;
   }
   updateLodBands();
+  updateBuildingsLOD();
   updateHud();
 
   if (renderer && scene && camera) {
