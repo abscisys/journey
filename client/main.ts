@@ -1,14 +1,158 @@
 //! Journey client — WebGPU / Three.js entry point.
 //!
-//! M2: steering + speed control.
-//!   * Smooth left/right steering (lerped target)
-//!   * Fixed or adaptive speed (slows when walking/driving up a hill)
-//!   * Pedestrian vs car driver mode (eye height, default speed, turn rate)
-//!   * HUD: mode, speed (m/s + km/h), adaptive status, slope ahead
+//! M3: Biomes.
+//!   * Biome presets: Earth city, field, campagne, Mars, Moon, Saturn
+//!   * Colour palettes, ground colours, sky/fog per biome
+//!   * Terrain noise parameters per biome (dunes, craters, red regolith)
+//!   * UI biome picker
 //! Built with Vite + TypeScript + Three.js WebGPURenderer.
 
 import * as THREE from 'three';
 import { WebGPURenderer } from 'three/webgpu';
+
+// ---------------------------------------------------------------------------
+// Biome definitions
+// ---------------------------------------------------------------------------
+type BiomeId = 'earth' | 'field' | 'campagne' | 'mars' | 'moon' | 'saturn';
+
+interface BiomeConfig {
+  id: BiomeId;
+  label: string;
+  // Colours
+  groundColor: number;
+  skyColor: number;
+  fogColor: number;
+  dotPalette: { r: number; g: number; b: number }[]; // 3-5 colours for dot cloud
+  // Noise parameters for terrain height
+  noiseScale: number;
+  noiseAmp: number;
+  noiseFreqMul: number;
+  noiseOctaves: number;
+  // Feature hints (visual only in M3; geometry in M4/M6)
+  craterDensity: number; // 0..1
+  duneDensity: number;   // 0..1
+  // Adaptive speed
+  gravityFactor: number; // 1.0 = Earth, affects slope slowdown
+}
+
+const BIOMES: Record<BiomeId, BiomeConfig> = {
+  earth: {
+    id: 'earth',
+    label: 'Earth city',
+    groundColor: 0x557a45,
+    skyColor: 0x1b2a1b,
+    fogColor: 0x1b2a1b,
+    dotPalette: [
+      { r: 0.2, g: 0.35, b: 0.15 },
+      { r: 0.35, g: 0.45, b: 0.2 },
+      { r: 0.4, g: 0.5, b: 0.25 },
+      { r: 0.3, g: 0.4, b: 0.2 },
+    ],
+    noiseScale: 0.006,
+    noiseAmp: 40,
+    noiseFreqMul: 2.1,
+    noiseOctaves: 4,
+    craterDensity: 0.05,
+    duneDensity: 0.1,
+    gravityFactor: 1.0,
+  },
+  field: {
+    id: 'field',
+    label: 'Field',
+    groundColor: 0x8fb06a,
+    skyColor: 0x2d4a2d,
+    fogColor: 0x2d4a2d,
+    dotPalette: [
+      { r: 0.55, g: 0.68, b: 0.42 },
+      { r: 0.7, g: 0.8, b: 0.5 },
+      { r: 0.5, g: 0.6, b: 0.35 },
+    ],
+    noiseScale: 0.004,
+    noiseAmp: 15,
+    noiseFreqMul: 2.0,
+    noiseOctaves: 3,
+    craterDensity: 0.0,
+    duneDensity: 0.05,
+    gravityFactor: 1.0,
+  },
+  campagne: {
+    id: 'campagne',
+    label: 'Campagne',
+    groundColor: 0xa68a64,
+    skyColor: 0x3a2e24,
+    fogColor: 0x3a2e24,
+    dotPalette: [
+      { r: 0.65, g: 0.55, b: 0.4 },
+      { r: 0.75, g: 0.6, b: 0.45 },
+      { r: 0.6, g: 0.5, b: 0.35 },
+    ],
+    noiseScale: 0.005,
+    noiseAmp: 25,
+    noiseFreqMul: 2.2,
+    noiseOctaves: 4,
+    craterDensity: 0.02,
+    duneDensity: 0.02,
+    gravityFactor: 1.0,
+  },
+  mars: {
+    id: 'mars',
+    label: 'Mars',
+    groundColor: 0x8b4513,
+    skyColor: 0x2a1a0e,
+    fogColor: 0x2a1a0e,
+    dotPalette: [
+      { r: 0.7, g: 0.3, b: 0.15 },
+      { r: 0.8, g: 0.4, b: 0.2 },
+      { r: 0.75, g: 0.35, b: 0.18 },
+      { r: 0.65, g: 0.25, b: 0.12 },
+    ],
+    noiseScale: 0.007,
+    noiseAmp: 60,
+    noiseFreqMul: 2.3,
+    noiseOctaves: 4,
+    craterDensity: 0.4,
+    duneDensity: 0.2,
+    gravityFactor: 0.38,
+  },
+  moon: {
+    id: 'moon',
+    label: 'Moon',
+    groundColor: 0x888888,
+    skyColor: 0x050508,
+    fogColor: 0x050508,
+    dotPalette: [
+      { r: 0.6, g: 0.6, b: 0.6 },
+      { r: 0.75, g: 0.75, b: 0.75 },
+      { r: 0.5, g: 0.5, b: 0.5 },
+    ],
+    noiseScale: 0.008,
+    noiseAmp: 80,
+    noiseFreqMul: 2.4,
+    noiseOctaves: 4,
+    craterDensity: 0.7,
+    duneDensity: 0.0,
+    gravityFactor: 0.16,
+  },
+  saturn: {
+    id: 'saturn',
+    label: 'Saturn',
+    groundColor: 0xf4c430,
+    skyColor: 0x1a1a2e,
+    fogColor: 0x1a1a2e,
+    dotPalette: [
+      { r: 0.9, g: 0.75, b: 0.2 },
+      { r: 1.0, g: 0.85, b: 0.3 },
+      { r: 0.85, g: 0.7, b: 0.15 },
+    ],
+    noiseScale: 0.005,
+    noiseAmp: 30,
+    noiseFreqMul: 2.0,
+    noiseOctaves: 3,
+    craterDensity: 0.2,
+    duneDensity: 0.3,
+    gravityFactor: 1.0, // gas giant surface proxy
+  },
+};
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -17,25 +161,6 @@ const CONFIG = {
   terrainSize: 2000,
   terrainSegments: 128,
   dotCount: 40_000,
-  // Modes
-  pedestrian: {
-    heightM: 1.6,
-    defaultSpeedMps: 1.4,   // walking
-    maxSpeedMps: 4.0,
-    turnRate: 1.6,          // rad/s at full steering
-  },
-  car: {
-    heightM: 1.1,
-    defaultSpeedMps: 13.9,  // 50 km/h
-    maxSpeedMps: 27.8,      // 100 km/h
-    turnRate: 0.9,          // rad/s at full steering
-  },
-  // Adaptive speed
-  adaptive: true,
-  slopeSlowdownStart: 5,    // degrees
-  slopeSlowdownFull: 25,    // degrees -> minimum speed multiplier
-  minSpeedMultiplier: 0.25,
-  // Fog / LOD bands
   fogNear: 400,
   fogFar: 1400,
   bandDotStart: 700,
@@ -44,6 +169,24 @@ const CONFIG = {
   bandMeshEnd: 700,
   bandGrayStart: 120,
   bandGrayEnd: 300,
+  // Modes
+  pedestrian: {
+    heightM: 1.6,
+    defaultSpeedMps: 1.4,
+    maxSpeedMps: 4.0,
+    turnRate: 1.6,
+  },
+  car: {
+    heightM: 1.1,
+    defaultSpeedMps: 13.9,
+    maxSpeedMps: 27.8,
+    turnRate: 0.9,
+  },
+  // Adaptive speed
+  adaptive: true,
+  slopeSlowdownStart: 5,
+  slopeSlowdownFull: 25,
+  minSpeedMultiplier: 0.25,
 };
 
 // ---------------------------------------------------------------------------
@@ -68,15 +211,18 @@ const input = {
   right: false,
   forward: true,
   targetSpeedMps: CONFIG.pedestrian.defaultSpeedMps,
-  speedMps: CONFIG.pedestrian.defaultSpeedMps, // smoothed actual
-  steeringTarget: 0,   // -1 .. 1 requested
-  steering: 0,         // -1 .. 1 smoothed (applied)
+  speedMps: CONFIG.pedestrian.defaultSpeedMps,
+  steeringTarget: 0,
+  steering: 0,
 };
 const adaptive = {
   enabled: true,
   slopeDeg: 0,
   multiplier: 1.0,
 };
+
+// M3 state
+let currentBiome: BiomeId = 'earth';
 
 // ---------------------------------------------------------------------------
 // Noise (deterministic, seedable)
@@ -89,47 +235,56 @@ function seedRandom(seed: number) {
   };
 }
 
-function simplexHeight(x: number, z: number, rnd: () => number): number {
-  const scale = 0.006;
+function simplexHeight(
+  x: number,
+  z: number,
+  rnd: () => number,
+  cfg: BiomeConfig
+): number {
+  const scale = cfg.noiseScale;
   let h = 0;
-  let amp = 40.0;
+  let amp = cfg.noiseAmp;
   let freq = scale;
-  for (let o = 0; o < 4; o++) {
+  for (let o = 0; o < cfg.noiseOctaves; o++) {
     const nx = Math.sin(x * freq + rnd() * 6.28) * 0.5 + 0.5;
     const nz = Math.cos(z * freq + rnd() * 6.28) * 0.5 + 0.5;
     h += (Math.sin(nx * 6.28 + nz * 6.28) * 0.5 + 0.5) * amp;
     amp *= 0.55;
-    freq *= 2.1;
+    freq *= cfg.noiseFreqMul;
   }
   return h;
 }
 
 // Sample terrain height at world x,z (matches buildTerrain noise exactly).
 function terrainHeight(x: number, z: number): number {
+  const cfg = BIOMES[currentBiome];
   const rnd = seedRandom(0x12345678);
-  return simplexHeight(x, z, rnd);
+  return simplexHeight(x, z, rnd, cfg);
 }
 
 // ---------------------------------------------------------------------------
-// Terrain construction
+// Terrain construction (M3: biome-aware)
 // ---------------------------------------------------------------------------
 function buildTerrain() {
+  const cfg = BIOMES[currentBiome];
   const rnd = seedRandom(0x12345678);
 
   // ---- Dot cloud (far band) ----
   const dotGeo = new THREE.BufferGeometry();
   const dotPos = new Float32Array(CONFIG.dotCount * 3);
   const dotCol = new Float32Array(CONFIG.dotCount * 3);
+  const pal = cfg.dotPalette;
   for (let i = 0; i < CONFIG.dotCount; i++) {
     const x = (Math.random() - 0.5) * CONFIG.terrainSize;
     const z = (Math.random() - 0.5) * CONFIG.terrainSize;
-    const y = simplexHeight(x, z, rnd);
+    const y = simplexHeight(x, z, rnd, cfg);
     dotPos[i * 3] = x;
     dotPos[i * 3 + 1] = y;
     dotPos[i * 3 + 2] = z;
-    dotCol[i * 3] = 0.2 + 0.3 * Math.random();
-    dotCol[i * 3 + 1] = 0.35 + 0.35 * Math.random();
-    dotCol[i * 3 + 2] = 0.15 + 0.2 * Math.random();
+    const c = pal[i % pal.length];
+    dotCol[i * 3] = c.r;
+    dotCol[i * 3 + 1] = c.g;
+    dotCol[i * 3 + 2] = c.b;
   }
   dotGeo.setAttribute('position', new THREE.BufferAttribute(dotPos, 3));
   dotGeo.setAttribute('color', new THREE.BufferAttribute(dotCol, 3));
@@ -154,11 +309,11 @@ function buildTerrain() {
   for (let i = 0; i < positions.length; i += 3) {
     const x = positions[i];
     const z = positions[i + 2];
-    positions[i + 1] = simplexHeight(x, z, rnd);
+    positions[i + 1] = simplexHeight(x, z, rnd, cfg);
   }
   meshGeo.computeVertexNormals();
   const meshMat = new THREE.MeshStandardMaterial({
-    color: 0x557a45,
+    color: cfg.groundColor,
     roughness: 0.9,
     metalness: 0.05,
     flatShading: true,
@@ -178,6 +333,20 @@ function buildTerrain() {
   (scene as THREE.Scene).add(grayMesh);
 }
 
+// Rebuild terrain when biome changes.
+function rebuildTerrain() {
+  if (!scene) return;
+  // Remove old terrain objects.
+  if (dots) scene.remove(dots);
+  if (mesh) scene.remove(mesh);
+  if (grayMesh) scene.remove(grayMesh);
+  dots = null;
+  mesh = null;
+  grayMesh = null;
+  buildTerrain();
+  updateLodBands();
+}
+
 // ---------------------------------------------------------------------------
 // M2: adaptive speed from terrain slope
 // ---------------------------------------------------------------------------
@@ -189,8 +358,7 @@ function computeAdaptiveSpeed(dt: number): void {
   }
 
   const cam = camera as THREE.Camera;
-  // Sample terrain directly ahead of the camera to estimate slope.
-  const lookDist = 8.0; // metres ahead
+  const lookDist = 8.0;
   const dir = new THREE.Vector3();
   cam.getWorldDirection(dir);
   const x0 = cam.position.x;
@@ -201,12 +369,15 @@ function computeAdaptiveSpeed(dt: number): void {
   const h1 = terrainHeight(x1, z1);
   const slopeDeg = Math.atan2(h1 - h0, lookDist) * (180 / Math.PI);
 
-  // Map slope -> speed multiplier.
+  const cfg = BIOMES[currentBiome];
+  // Gravity factor scales how much slope affects speed (lower gravity = less slowdown).
+  const effectiveStart = CONFIG.slopeSlowdownStart / Math.max(cfg.gravityFactor, 0.1);
+  const effectiveFull = CONFIG.slopeSlowdownFull / Math.max(cfg.gravityFactor, 0.1);
+
   let mult = 1.0;
-  if (slopeDeg > CONFIG.slopeSlowdownStart) {
+  if (slopeDeg > effectiveStart) {
     const t = Math.min(
-      (slopeDeg - CONFIG.slopeSlowdownStart) /
-        (CONFIG.slopeSlowdownFull - CONFIG.slopeSlowdownStart),
+      (slopeDeg - effectiveStart) / (effectiveFull - effectiveStart),
       1,
     );
     mult = 1.0 - t * (1.0 - CONFIG.minSpeedMultiplier);
@@ -214,9 +385,8 @@ function computeAdaptiveSpeed(dt: number): void {
   adaptive.slopeDeg = slopeDeg;
   adaptive.multiplier = mult;
 
-  // Smooth the actual speed toward the target (target already includes multiplier).
   const target = input.targetSpeedMps * mult;
-  const accel = 3.0; // m/s^2 smoothing
+  const accel = 3.0;
   input.speedMps += (target - input.speedMps) * Math.min(dt * accel, 1);
 }
 
@@ -227,28 +397,24 @@ function updateCamera(dt: number) {
   if (!camera) return;
 
   const cam = camera as THREE.Camera;
-  const cfg = mode.isCar ? CONFIG.car : CONFIG.pedestrian;
+  const mcfg = mode.isCar ? CONFIG.car : CONFIG.pedestrian;
+  const bcfg = BIOMES[currentBiome];
 
-  // Smooth steering toward target.
-  const steerLerp = 5.0; // s^-1
+  const steerLerp = 5.0;
   input.steering += (input.steeringTarget - input.steering) * Math.min(dt * steerLerp, 1);
 
-  // Apply yaw before forward translation for a natural arc.
   if (input.steering !== 0) {
-    cam.rotation.y += input.steering * cfg.turnRate * dt;
+    cam.rotation.y += input.steering * mcfg.turnRate * dt;
   }
 
-  // Forward motion along camera heading at actual (adaptive-smoothed) speed.
   const speed = input.speedMps * dt;
   cam.translateZ(-speed);
 
-  // Follow terrain height (adaptive hill-following).
   const h = terrainHeight(cam.position.x, cam.position.z);
-  cam.position.y = h + cfg.heightM;
+  cam.position.y = h + mcfg.heightM;
 
   distanceTraveled += speed;
 
-  // World wrap (infinite treadmill).
   if (Math.abs(cam.position.x) > CONFIG.terrainSize * 0.4
     || Math.abs(cam.position.z) > CONFIG.terrainSize * 0.4) {
     const shiftX = Math.round(cam.position.x / CONFIG.terrainSize) * CONFIG.terrainSize;
@@ -256,12 +422,9 @@ function updateCamera(dt: number) {
     if (shiftX !== 0 || shiftZ !== 0) {
       cam.position.x -= shiftX;
       cam.position.z -= shiftZ;
-      (dots as THREE.Points).position.x += shiftX;
-      (dots as THREE.Points).position.z += shiftZ;
-      (mesh as THREE.Mesh).position.x += shiftX;
-      (mesh as THREE.Mesh).position.z += shiftZ;
-      (grayMesh as THREE.Mesh).position.x += shiftX;
-      (grayMesh as THREE.Mesh).position.z += shiftZ;
+      if (dots) { (dots as THREE.Points).position.x += shiftX; (dots as THREE.Points).position.z += shiftZ; }
+      if (mesh) { (mesh as THREE.Mesh).position.x += shiftX; (mesh as THREE.Mesh).position.z += shiftZ; }
+      if (grayMesh) { (grayMesh as THREE.Mesh).position.x += shiftX; (grayMesh as THREE.Mesh).position.z += shiftZ; }
     }
   }
 }
@@ -286,7 +449,8 @@ function updateLodBands() {
   grayMat.opacity = 0.35;
   grayMesh.visible = true;
 
-  ;(scene as THREE.Scene).fog = new THREE.FogExp2(0x3a5a3a, 0.0018);
+  const cfg = BIOMES[currentBiome];
+  ;(scene as THREE.Scene).fog = new THREE.FogExp2(cfg.fogColor, 0.0018);
 }
 
 // ---------------------------------------------------------------------------
@@ -320,8 +484,8 @@ async function init() {
   container.appendChild((renderer as any).domElement);
 
   scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x1b2a1b);
-  scene.fog = new THREE.FogExp2(0x1b2a1b, 0.0018);
+  scene.background = new THREE.Color(BIOMES.earth.skyColor);
+  scene.fog = new THREE.FogExp2(BIOMES.earth.fogColor, 0.0018);
 
   camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.5, 2000);
   camera.position.set(0, CONFIG.pedestrian.heightM, 0);
@@ -339,30 +503,62 @@ async function init() {
 }
 
 // ---------------------------------------------------------------------------
-// UI (M2: mode, speed m/s + km/h, adaptive, slope)
+// UI (M3: biome picker)
 // ---------------------------------------------------------------------------
 function buildUI() {
   const hud = document.createElement('div');
   hud.id = 'journey-hud';
   hud.style.cssText = `
     position:fixed; top:12px; left:12px; color:#e8f5e9; font-family:system-ui,sans-serif;
-    background:rgba(0,0,0,0.55); padding:12px 16px; border-radius:10px; pointer-events:none;
+    background:rgba(0,0,0,0.55); padding:12px 16px; border-radius:10px; pointer-events:auto;
     font-size:13px; line-height:1.6; border:1px solid rgba(255,255,255,0.25);
     backdrop-filter: blur(6px); min-width:260px;
   `;
+  const biomeOptions = Object.values(BIOMES)
+    .map(b => `<option value="${b.id}">${b.label}</option>`).join('');
   hud.innerHTML = `
-    <div style="font-weight:800; letter-spacing:.09em; text-transform:uppercase; font-size:11px; opacity:.75; margin-bottom:8px">journey · M2 steering+speed</div>
+    <div style="font-weight:800; letter-spacing:.09em; text-transform:uppercase; font-size:11px; opacity:.75; margin-bottom:8px">journey · M3 biomes</div>
     <div id="j-mode">mode: pedestrian · fictitious · earth</div>
+    <div>biome: <select id="j-biome">${biomeOptions}</select></div>
     <div id="j-speed">speed: <span id="j-val">1.4</span> m/s &nbsp;<span id="j-kmh">(5.0 km/h)</span></div>
     <div id="j-adaptive">adaptive: <span id="j-adapt-val">on</span> &nbsp;|&nbsp; slope: <span id="j-slope">0.0°</span></div>
     <div id="j-controls">WASD/arrows: steer · +/-: speed · C: car/pedestrian · V: adaptive toggle</div>
     <div id="j-lod" style="margin-top:6px; opacity:.85; font-size:11px">LOD: dots → mesh → gray → full colour</div>
   `;
   document.body.appendChild(hud);
+
+  const sel = document.getElementById('j-biome') as HTMLSelectElement;
+  sel.addEventListener('change', () => {
+    const id = sel.value as BiomeId;
+    setBiome(id);
+  });
+}
+
+function setBiome(id: BiomeId) {
+  currentBiome = id;
+  const cfg = BIOMES[id];
+  const mcfg = mode.isCar ? CONFIG.car : CONFIG.pedestrian;
+
+  // Rebuild terrain with biome noise + colours.
+  rebuildTerrain();
+
+  // Update scene background/fog.
+  if (scene) {
+    (scene as THREE.Scene).background = new THREE.Color(cfg.skyColor);
+    updateLodBands();
+  }
+
+  // Reset speed to biome default.
+  input.targetSpeedMps = mcfg.defaultSpeedMps;
+  input.speedMps = mcfg.defaultSpeedMps;
+  if (camera) (camera as THREE.Camera).position.y = terrainHeight(0, 0) + mcfg.heightM;
+
+  updateHud();
 }
 
 function updateHud() {
-  const cfg = mode.isCar ? CONFIG.car : CONFIG.pedestrian;
+  const mcfg = mode.isCar ? CONFIG.car : CONFIG.pedestrian;
+  const bcfg = BIOMES[currentBiome];
   const mps = input.speedMps;
   const kmh = (mps * 3.6).toFixed(0);
   const valEl = document.getElementById('j-val');
@@ -370,16 +566,18 @@ function updateHud() {
   const modeEl = document.getElementById('j-mode');
   const adaptEl = document.getElementById('j-adapt-val');
   const slopeEl = document.getElementById('j-slope');
+  const sel = document.getElementById('j-biome') as HTMLSelectElement | null;
 
   if (valEl) valEl.textContent = mps.toFixed(1);
   if (kmhEl) kmhEl.textContent = `(${kmh} km/h)`;
-  if (modeEl) modeEl.textContent = `mode: ${mode.isCar ? 'car' : 'pedestrian'} · fictitious · earth`;
+  if (modeEl) modeEl.textContent = `mode: ${mode.isCar ? 'car' : 'pedestrian'} · fictitious · ${bcfg.label}`;
   if (adaptEl) adaptEl.textContent = adaptive.enabled ? 'on' : 'off';
   if (slopeEl) slopeEl.textContent = adaptive.slopeDeg.toFixed(1) + '°';
+  if (sel) sel.value = currentBiome;
 }
 
 // ---------------------------------------------------------------------------
-// Input (M2)
+// Input (M2 + M3)
 // ---------------------------------------------------------------------------
 function onKeyDown(e: KeyboardEvent) {
   switch (e.code) {
@@ -400,7 +598,7 @@ function onKeyDown(e: KeyboardEvent) {
       const cfg = mode.isCar ? CONFIG.car : CONFIG.pedestrian;
       input.targetSpeedMps = cfg.defaultSpeedMps;
       if (camera) {
-        (camera as THREE.Camera).position.y = cfg.heightM;
+        (camera as THREE.Camera).position.y = terrainHeight(camera.position.x, camera.position.z) + cfg.heightM;
       }
       updateHud();
       break;
@@ -440,7 +638,6 @@ function animate() {
     computeAdaptiveSpeed(dt);
     updateCamera(dt);
   } else {
-    // Ease to a stop when not moving forward.
     input.speedMps *= Math.pow(0.1, dt);
     adaptive.slopeDeg = 0;
     adaptive.multiplier = 1.0;
