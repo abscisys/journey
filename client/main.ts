@@ -426,6 +426,95 @@ function updateBuildingsLOD() {
   buildings.visible = !far;
 }
 
+// ---------------------------------------------------------------------------
+// M7: Video download (client-side capture + encode)
+// ---------------------------------------------------------------------------
+let videoRecorder: {
+  mediaRecorder: MediaRecorder | null;
+  chunks: Blob[];
+  startTime: number | null;
+} = {
+  mediaRecorder: null,
+  chunks: [],
+  startTime: null,
+};
+
+function startVideoCapture(): boolean {
+  if (!renderer) return false;
+  // Stop any existing recording.
+  stopVideoCapture();
+
+  const canvas = (renderer as any).domElement as HTMLCanvasElement;
+  if (!canvas) return false;
+
+  // Capture canvas as a MediaStream and record with MediaRecorder.
+  const stream = canvas.captureStream(30); // 30 fps
+  try {
+    const options = { mimeType: 'video/webm; codecs=vp9' };
+    const mediaRecorder = new MediaRecorder(stream, options);
+    videoRecorder.mediaRecorder = mediaRecorder;
+    videoRecorder.chunks = [];
+    videoRecorder.startTime = performance.now();
+
+    mediaRecorder.ondataavailable = (e: BlobEvent) => {
+      if (e.data && e.data.size > 0) {
+        videoRecorder.chunks.push(e.data);
+      }
+    };
+
+    mediaRecorder.onstop = () => {
+      const blob = new Blob(videoRecorder.chunks, { type: 'video/webm' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.style.display = 'none';
+      a.href = url;
+      a.download = `journey-${Date.now()}.webm`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      videoRecorder.mediaRecorder = null;
+      videoRecorder.chunks = [];
+      videoRecorder.startTime = null;
+      updateHud();
+    };
+
+    mediaRecorder.start(1000); // collect data every 1s
+    updateHud();
+    return true;
+  } catch (err) {
+    console.error('Video capture failed:', err);
+    videoRecorder.mediaRecorder = null;
+    return false;
+  }
+}
+
+function stopVideoCapture(): void {
+  if (videoRecorder.mediaRecorder) {
+    try {
+      videoRecorder.mediaRecorder.stop();
+    } catch (_) {
+      // already stopped
+    }
+    videoRecorder.mediaRecorder = null;
+    videoRecorder.chunks = [];
+    videoRecorder.startTime = null;
+    updateHud();
+  }
+}
+
+function isRecording(): boolean {
+  return videoRecorder.mediaRecorder !== null;
+}
+
+function recordingDurationMs(): number {
+  if (!videoRecorder.startTime) return 0;
+  return performance.now() - videoRecorder.startTime;
+}
+
+// ---------------------------------------------------------------------------
+// Camera & movement (M2 + M4)
+// ---------------------------------------------------------------------------
 function updateCameraGPS(dt: number) {
   if (!camera || !routePoints.length) return;
 
@@ -774,6 +863,12 @@ function buildUI() {
       <button id="j-gps-stop" style="font-size:10px; padding:2px 6px; cursor:pointer; display:none">stop</button>
       <div id="j-gps-status" style="font-size:10px; opacity:.7; margin-top:3px">idle</div>
     </div>
+    <div id="j-video" style="margin-top:8px; padding:6px; background:rgba(255,255,255,0.08); border-radius:6px; border:1px dashed rgba(255,255,255,0.3);">
+      <div style="font-size:11px; opacity:.8">Video download</div>
+      <button id="j-video-record" style="font-size:10px; padding:2px 6px; cursor:pointer">record</button>
+      <button id="j-video-download" style="font-size:10px; padding:2px 6px; cursor:pointer; display:none">download</button>
+      <div id="j-video-status" style="font-size:10px; opacity:.7; margin-top:3px">idle</div>
+    </div>
     <div id="j-speed">speed: <span id="j-val">1.4</span> m/s &nbsp;<span id="j-kmh">(5.0 km/h)</span></div>
     <div id="j-adaptive">adaptive: <span id="j-adapt-val">on</span> &nbsp;|&nbsp; slope: <span id="j-slope">0.0°</span></div>
     <div id="j-controls">WASD/arrows: steer · +/-: speed · C: car/pedestrian · V: adaptive toggle</div>
@@ -816,6 +911,27 @@ function buildUI() {
     stopBtn.style.display = 'none';
     statusEl.textContent = 'idle';
   });
+
+  const recordBtn = document.getElementById('j-video-record') as HTMLButtonElement;
+  const downloadBtn = document.getElementById('j-video-download') as HTMLButtonElement;
+  const videoStatusEl = document.getElementById('j-video-status') as HTMLDivElement;
+  recordBtn.addEventListener('click', () => {
+    if (isRecording()) {
+      stopVideoCapture();
+      recordBtn.textContent = 'record';
+      downloadBtn.style.display = 'inline-block';
+      videoStatusEl.textContent = 'recorded';
+    } else {
+      const ok = startVideoCapture();
+      if (ok) {
+        recordBtn.textContent = 'stop';
+        downloadBtn.style.display = 'none';
+        videoStatusEl.textContent = 'recording…';
+      } else {
+        videoStatusEl.textContent = 'capture not supported';
+      }
+    }
+  });
 }
 
 function setBiome(id: BiomeId) {
@@ -851,6 +967,8 @@ function updateHud() {
   const adaptEl = document.getElementById('j-adapt-val');
   const slopeEl = document.getElementById('j-slope');
   const sel = document.getElementById('j-biome') as HTMLSelectElement | null;
+  const videoStatusEl = document.getElementById('j-video-status') as HTMLDivElement | null;
+  const recordBtn = document.getElementById('j-video-record') as HTMLButtonElement | null;
 
   if (valEl) valEl.textContent = mps.toFixed(1);
   if (kmhEl) kmhEl.textContent = `(${kmh} km/h)`;
@@ -858,6 +976,15 @@ function updateHud() {
   if (adaptEl) adaptEl.textContent = adaptive.enabled ? 'on' : 'off';
   if (slopeEl) slopeEl.textContent = adaptive.slopeDeg.toFixed(1) + '°';
   if (sel) sel.value = currentBiome;
+
+  // M7: recording status
+  if (isRecording()) {
+    const secs = (recordingDurationMs() / 1000).toFixed(1);
+    if (videoStatusEl) videoStatusEl.textContent = `recording ${secs}s`;
+    if (recordBtn) recordBtn.textContent = 'stop';
+  } else if (videoStatusEl && videoStatusEl.textContent === 'recording…') {
+    // keep last state until user clicks
+  }
 }
 
 // ---------------------------------------------------------------------------

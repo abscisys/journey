@@ -21,23 +21,41 @@ Movie realisation · light management · 3D mapping · 3D rendering · execution
 
 ## Quick start
 
-### Client (MVP)
+### Prerequisites
+- **Node.js** (for the client)
+- **Rust** toolchain (for the server)
+
+### Client — live preview (dev server)
 ```bash
 cd client
 npm install
-npm run dev   # http://localhost:5173
+npm run dev          # http://localhost:5173
 ```
-Open Chrome/Edge (WebGPU required). Use arrows/WASD to steer, +/- to change speed.
+Open Chrome/Edge (WebGPU required). Controls: WASD/arrows steer, +/- speed, C = car/pedestrian, V = adaptive toggle, dropdown = biome.
+
+### Client — production build
+```bash
+cd client
+npm run build        # output: ../dist/ (repo root)
+```
+Then serve `dist/` with any static server, e.g. `npx serve dist` from the repo root.
 
 ### Server
 ```bash
-cargo run --release   # http://0.0.0.0:3030
+cargo run --release  # runs from repo root; binary at target/release/journey-server
+                     # listens on http://0.0.0.0:3030
 ```
+
+### Full journey experience (M1–M6)
+1. Start the server: `cargo run --release` (or run `target/release/journey-server.exe`)
+2. Serve the client: `npx serve dist` (from repo root) → `http://localhost:5000`
+3. Open `http://localhost:5000` in Chrome/Edge (WebGPU required)
+4. GPS mode: enter lat/lon A + lat/lon B, click **go**; camera auto-drives along the route
 
 ### Endpoints
 - `GET /health`
-- `POST /api/v1/journey` (GPS journey package, stubbed for MVP)
-- `POST /api/v1/session/pq` (post-quantum ML-KEM/ML-DSA session setup)
+- `POST /api/v1/journey` — returns `{ journey_id, polyline, elevation_m, buildings[], tile_meta }`
+- `POST /api/v1/session/pq` — post-quantum Kyber-1024 + Dilithium-5 hybrid session setup
 
 ## Project plan
 See `docs/project-plan.md` — MVP first, then parallel milestones, each feature on its own branch, merged after 4-agent review (architect, security, performance, tech experts).
